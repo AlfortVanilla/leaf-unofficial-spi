@@ -1,12 +1,13 @@
 /* axleafu - Leaf 作品の書庫を開く Susie 書庫プラグイン（非公式）
-   対応: KCAP / LAC / LEAFPACK / .a / ホワイトアルバム（1998）の .pak / まじかる☆アンティークの .Pak */
+   対応: KCAP / LAC / LEAFPACK / .a / ホワイトアルバム（1998）・こみっくパーティー（1999）の .pak /
+   まじかる☆アンティークの .Pak / こみっくパーティーDCE の .ar1 */
 #include "common.h"
 
-#define PLUGIN_NAME "axleafu - Leaf archive plug-in (unofficial) ver 0.1"
-#define WPLUGIN_NAME L"axleafu - Leaf archive plug-in (unofficial) ver 0.1"
+#define PLUGIN_NAME "axleafu - Leaf archive plug-in (unofficial) ver 0.2"
+#define WPLUGIN_NAME L"axleafu - Leaf archive plug-in (unofficial) ver 0.2"
 
-enum { F_NONE, F_KCAP, F_LAC, F_LEAFPACK, F_A, F_WA1, F_MA };
-static const char *const METHOD[] = { "", "KCAP", "LAC", "LEAFPACK", "LEAF_A", "WA1PAK", "MAPAK" };
+enum { F_NONE, F_KCAP, F_LAC, F_LEAFPACK, F_A, F_WA1, F_MA, F_AR1 };
+static const char *const METHOD[] = { "", "KCAP", "LAC", "LEAFPACK", "LEAF_A", "WA1PAK", "MAPAK", "AR10" };
 
 typedef struct {
     char name[200];
@@ -14,8 +15,10 @@ typedef struct {
     u32 size;         /* 書庫の中の大きさ */
     u32 usize;        /* 取り出したときの大きさ（Susie はこの大きさでデータを扱う） */
     u8 packed;
-    u8 hidden;        /* WA1 の .c16（対の .grp に合わせて出すので一覧に出さない） */
+    u8 hidden;        /* WA1 の .c16 と .msk（対の .grp に合わせて出すので一覧に出さない） */
     int pal;          /* WA1 の .grp と対になる .c16 の番号（なければ -1） */
+    int msk;          /* WA1 の .grp と対になる .msk の番号 + 1（なければ 0） */
+    int sub;          /* AR1: 何枚も入った .cz1 から取り出す 1 枚の番号（1 から。0 ならファイル全体） */
 } Entry;
 
 typedef struct {
@@ -53,14 +56,18 @@ static int detect(const u8 *h, size_t n, u64 total) {
     if (n >= 8 && memcmp(h, "KCAP", 4) == 0) return F_KCAP;
     if (n >= 8 && memcmp(h, "LAC\0", 4) == 0) return F_LAC;
     if (n >= 10 && memcmp(h, "LEAFPACK", 8) == 0) return F_LEAFPACK;
+    if (n >= 20 && memcmp(h, "ar10", 4) == 0 && rd32(h + 4) > 0 && rd32(h + 8) > 13 && rd32(h + 8) < total) return F_AR1;
     if (n >= 4 && rd16(h) == 0xAF1E && rd16(h + 2) > 0) return F_A;
     if (n >= 32 && rd32(h + 4) == MA_MAGIC && rd16(h + 0x1C) > 0 &&
         32 + 32 * (u64)rd16(h + 0x1C) <= total) return F_MA;
     if (n >= 32) {
         u32 cnt = rd32(h), i;
         if (cnt > 0 && cnt < 0x100000 && rd32(h + 28) == 4 + 28 * cnt && 4 + 28 * (u64)cnt <= total) {
-            for (i = 0; i < 16 && h[4 + i]; i++)
-                if (h[4 + i] < 0x20) return F_NONE;
+            /* こみっくパーティーには、先頭に空き（名前も大きさもない件）が並ぶ書庫がある。空きは飛ばして最初の名前で確かめる */
+            u32 k = 0;
+            while (k + 1 < cnt && 4 + 28 * (k + 2) <= n && !h[4 + 28 * k] && !rd32(h + 20 + 28 * k)) k++;
+            for (i = 0; i < 16 && h[4 + 28 * k + i]; i++)
+                if (h[4 + 28 * k + i] < 0x20) return F_NONE;
             if (i > 0) return F_WA1;
         }
     }
@@ -233,7 +240,71 @@ static Archive *load_wa1(Src *s) {
             if (best < 0 || (k < j && (best > j || k > best))) best = k;
         }
         g->pal = best;
+        if (best < 0) continue;
+        /* こみっくパーティー（1999）の透明度（.msk）。.grp より後ろで一番近いものを対にする */
+        for (k = 0; k < a->n; k++) {
+            Entry *c = &a->e[k];
+            if (!ext_is(c->name, "msk") || (size_t)(strrchr(c->name, '.') - c->name) != sl ||
+                _strnicmp(c->name, g->name, sl) != 0) continue;
+            c->hidden = 1;
+            if (!g->msk || (k > j && g->msk - 1 < j)) g->msk = k + 1;
+        }
     }
+    return a;
+}
+
+/* AR1（こみっくパーティーDCE）: "ar10" + 件数 u32 + データ部の始まり u32、続いて索引。
+   索引: 1 バイト k、件ごとに 名前\0 + 位置 u32（データ部の始まりから）
+   各件: 大きさ u32、(鍵長 ^ k) u8、鍵、鍵を繰り返して XOR した中身 */
+static int ar1_head(Src *s, u64 off, u8 k, u32 *size, u8 *key, u32 *keylen) {
+    u8 h[5];
+    if (!src_read(s, off, h, 5)) return 0;
+    *size = rd32(h); *keylen = (u32)(h[4] ^ k);
+    if (*keylen == 0 || off + 5 + *keylen + *size > s->size) return 0;
+    return src_read(s, off + 5, key, *keylen);
+}
+
+static Archive *load_ar1(Src *s) {
+    u8 h[12], key[256], *tab, b[8 + 16 * 64]; u32 n, start, tn, i, p = 1; Archive *a; int cap;
+    if (!src_read(s, 0, h, 12)) return NULL;
+    n = rd32(h + 4); start = rd32(h + 8);
+    if (start <= 13 || start > s->size || start > 0x10000000 || n == 0 || n > start / 5) return NULL;
+    tn = start - 12;
+    tab = (u8 *)malloc(tn);
+    if (!tab) return NULL;
+    if (!src_read(s, 12, tab, tn) || !(a = new_archive(F_AR1, (int)n))) { free(tab); return NULL; }
+    cap = (int)n; a->n = 0; a->key[0] = tab[0];
+    for (i = 0; i < n; i++) {
+        u32 e = p, size, kl, j, m, cnt; Entry *t;
+        while (e < tn && tab[e]) e++;
+        if (e + 5 > tn) break;
+        t = &a->e[a->n];
+        copy_name(t->name, tab + p, 199);
+        t->off = (u64)start + rd32(tab + e + 1); t->pal = -1; p = e + 5;
+        if (!ar1_head(s, t->off, tab[0], &size, key, &kl)) continue;
+        t->size = 5 + kl + size; t->usize = size; a->n++;
+        /* 立ち絵の .cz1 には、体と目・口の差分が何枚も入っている。1 枚ずつ「名前#番号.cz1」としても一覧に出す */
+        if (!ext_is(t->name, "cz1") || size < 24) continue;
+        m = size < sizeof b ? size : sizeof b;
+        if (!src_read(s, t->off + 5 + kl, b, m)) continue;
+        for (j = 0; j < m; j++) b[j] ^= key[j % kl];
+        cnt = rd32(b + 4);
+        if (memcmp(b, "cz10", 4) != 0 || cnt < 2 || cnt > 64 || 8 + 16 * cnt > m || lstrlenA(t->name) > 180) continue;
+        if (a->n + (int)cnt + (int)(n - i) > cap) {
+            Entry *ne; int nc = cap * 2 + (int)cnt;
+            if (!(ne = (Entry *)realloc(a->e, sizeof(Entry) * nc))) continue;
+            memset(ne + cap, 0, sizeof(Entry) * (nc - cap));
+            a->e = ne; cap = nc;
+        }
+        for (j = 0; j < cnt; j++) {
+            const Entry *src = &a->e[a->n - 1 - (int)j]; Entry *d = &a->e[a->n]; int l;
+            *d = *src; d->sub = (int)j + 1; d->usize = 24 + rd32(b + 8 + 16 * j + 8);
+            l = (int)(strrchr(d->name, '.') - d->name);
+            wsprintfA(d->name + l, "#%u.cz1", j + 1);
+            a->n++;
+        }
+    }
+    free(tab);
     return a;
 }
 
@@ -266,7 +337,7 @@ static void fill_usize(Src *s, Archive *a) {
     int i;
     for (i = 0; i < a->n; i++) {
         Entry *t = &a->e[i]; u8 h[28];
-        t->usize = t->size;
+        if (a->fmt != F_AR1) t->usize = t->size;   /* AR1 は索引を読むときに調べてある */
         switch (a->fmt) {
         case F_KCAP: case F_WA1:
             if (t->packed && t->size > 8 && src_read(s, t->off, h, 8)) t->usize = rd32(h + 4);
@@ -295,7 +366,8 @@ static void fill_usize(Src *s, Archive *a) {
     }
     if (a->fmt == F_WA1)
         for (i = 0; i < a->n; i++)
-            if (a->e[i].pal >= 0) a->e[i].usize = 12 + a->e[a->e[i].pal].usize + a->e[i].usize;
+            if (a->e[i].pal >= 0) a->e[i].usize = 12 + a->e[a->e[i].pal].usize + a->e[i].usize +
+                                                           (a->e[i].msk ? a->e[a->e[i].msk - 1].usize : 0);
 }
 
 static Archive *load_archive0(Src *s);
@@ -315,6 +387,7 @@ static Archive *load_archive0(Src *s) {
     case F_A: return load_a(s);
     case F_WA1: return load_wa1(s);
     case F_MA: return load_ma(s);
+    case F_AR1: return load_ar1(s);
     }
     return NULL;
 }
@@ -357,9 +430,11 @@ static Archive *get_archive(LPCSTR path, LONG_PTR base, int *err) {
 
 /* ホワイトアルバム（1998）の LZ: フラグは下位ビットから（1 = そのまま）、参照 lo,hi は
    長さ (lo & 15) + 3（15 なら次の 1 バイトを足す）、位置 (hi << 4) | (lo >> 4)、2048 バイトの窓。
-   参照は書き込む前の窓の内容を読む */
+   参照は書き込む前の窓の内容を読む。窓の初めの値は 0xFF
+   （こみっくパーティーの透明度のデータは、まだ書いていない所の 0xFF を参照する） */
 static size_t wa1_lz(const u8 *s, size_t n, u8 *o, size_t osz) {
     u8 win[2048], tmp[300]; u32 wp = 0; size_t p = 0, op = 0;
+    u32 fill = 0;   /* 窓に書いた量。埋まるまでは、書いた範囲の終わりで先頭へ折り返す */
     memset(win, 0, sizeof win);
     while (p < n && op < osz) {
         u32 f = s[p++]; int b;
@@ -367,6 +442,7 @@ static size_t wa1_lz(const u8 *s, size_t n, u8 *o, size_t osz) {
             if (p >= n || op >= osz) break;
             if ((f >> b) & 1) {
                 u8 c = s[p++]; o[op++] = c; win[wp] = c; wp = (wp + 1) & 2047;
+                if (fill < 2048) fill++;
             } else {
                 u32 lo, hi, ln, off, k;
                 if (p + 1 >= n) { p = n; break; }
@@ -374,8 +450,8 @@ static size_t wa1_lz(const u8 *s, size_t n, u8 *o, size_t osz) {
                 ln = (lo & 15) + 3;
                 if ((lo & 15) == 15 && p < n) ln += s[p++];
                 off = (hi << 4) | (lo >> 4);
-                for (k = 0; k < ln; k++) tmp[k] = win[(off + k) & 2047];
-                for (k = 0; k < ln && op < osz; k++) { o[op++] = tmp[k]; win[wp] = tmp[k]; wp = (wp + 1) & 2047; }
+                for (k = 0; k < ln; k++) tmp[k] = fill ? win[(off + k) % fill] : 0;
+                for (k = 0; k < ln && op < osz; k++) { o[op++] = tmp[k]; win[wp] = tmp[k]; wp = (wp + 1) & 2047; if (fill < 2048) fill++; }
             }
         }
     }
@@ -460,6 +536,21 @@ static u8 *extract(Src *s, Archive *a, int idx, size_t *out_n, int *err) {
             memmove(d, d + 20, n - 20); n -= 20;
         }
         break;
+    case F_AR1:
+        {
+            size_t kl = (size_t)(d[4] ^ a->key[0]), m = n - 5 - kl, i;
+            for (i = 0; i < m; i++) d[5 + kl + i] ^= d[5 + i % kl];
+            memmove(d, d + 5 + kl, m); n = m;
+            if (t->sub) {   /* 1 枚だけの cz10 に作り直す */
+                u32 cnt = rd32(d + 4), j; size_t p = 8 + 16 * (size_t)cnt, sz;
+                for (j = 0; j + 1 < (u32)t->sub; j++) p += rd32(d + 16 + 16 * j);
+                sz = rd32(d + 16 + 16 * j);
+                if (p > n || sz > n - p) { *err = SPI_BROKEN; break; }
+                memmove(d + 8, d + 8 + 16 * j, 16); d[4] = 1; d[5] = d[6] = d[7] = 0;
+                memmove(d + 24, d + p, sz); n = 24 + sz;
+            }
+        }
+        break;
     }
     if (*err) { free(d); return NULL; }
     if (o) { free(d); return o; }
@@ -467,18 +558,35 @@ static u8 *extract(Src *s, Archive *a, int idx, size_t *out_n, int *err) {
     return d;
 }
 
-/* WA1 の .grp は対の .c16 と合わせて "LEAFGRP\0" + 0 (u32) + c16 + grp の形で出す（ifleafu で表示できる） */
+/* WA1 の .grp は対の .c16 と合わせて "LEAFGRP\0" + 種類 (u32) + c16 + grp の形で出す（ifleafu で表示できる）。
+   種類 0: grp は 幅・高さ + 画素（ホワイトアルバム）
+   種類 1: grp は x・y・幅・高さ + 画素（こみっくパーティー）。画素の後ろに余りがあることがある
+   種類 3: 1 の後ろに、8bit の透明度（.msk、幅×高さ）が続く */
+static u32 grp_kind(const u8 *g, size_t n) {
+    size_t w, h;
+    if (n < 8 || 4 + (size_t)rd16(g) * rd16(g + 2) == n) return 0;
+    w = rd16(g + 4); h = rd16(g + 6);
+    return w && h && w <= 4096 && h <= 4096 && 8 + w * h <= n;
+}
+
 static u8 *extract_entry(Src *s, Archive *a, int idx, size_t *out_n, int *err) {
-    u8 *g, *c, *o; size_t gn, cn;
+    u8 *g, *c, *o, *m = NULL; size_t gn, cn, mn = 0; u32 kind;
     if (a->fmt != F_WA1 || a->e[idx].pal < 0) return extract(s, a, idx, out_n, err);
     if (!(g = extract(s, a, idx, &gn, err))) return NULL;
     if (!(c = extract(s, a, a->e[idx].pal, &cn, err))) { free(g); return NULL; }
-    o = (u8 *)malloc(12 + cn + gn);
+    kind = grp_kind(g, gn);
+    if (a->e[idx].msk) {
+        if (!(m = extract(s, a, a->e[idx].msk - 1, &mn, err))) { free(g); free(c); return NULL; }
+        if (kind && mn >= (size_t)rd16(g + 4) * rd16(g + 6)) kind = 3;
+    }
+    o = (u8 *)malloc(12 + cn + gn + mn);
     if (o) {
         memcpy(o, "LEAFGRP\0\0\0\0\0", 12); memcpy(o + 12, c, cn); memcpy(o + 12 + cn, g, gn);
-        *out_n = 12 + cn + gn;
+        o[8] = (u8)kind;
+        if (m) memcpy(o + 12 + cn + gn, m, mn);
+        *out_n = 12 + cn + gn + mn;
     } else *err = SPI_NO_MEMORY;
-    free(g); free(c);
+    free(g); free(c); free(m);
     return o;
 }
 
@@ -497,8 +605,8 @@ int WINAPI GetPluginInfo(int infono, LPSTR buf, int buflen) {
     switch (infono) {
     case 0: return set_info(buf, buflen, "00AM");
     case 1: return set_info(buf, buflen, PLUGIN_NAME);
-    case 2: return set_info(buf, buflen, "*.pak;*.a");
-    case 3: return set_info(buf, buflen, "Leaf archive (KCAP/LAC/LEAFPACK/A/WHITE ALBUM/Magical Antique)");
+    case 2: return set_info(buf, buflen, "*.pak;*.a;*.ar1");
+    case 3: return set_info(buf, buflen, "Leaf archive (KCAP/LAC/LEAFPACK/A/WHITE ALBUM/Comic Party/Magical Antique)");
     }
     return 0;
 }

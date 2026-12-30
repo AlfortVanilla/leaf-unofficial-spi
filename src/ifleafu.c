@@ -1,12 +1,13 @@
 /* ifleafu - Leaf 作品の画像を表示する Susie 画像プラグイン（非公式）
-   対応: LF2 / LFG / LCF / LGF / PX / LEAFGRP（ホワイトアルバム）/ まじかる☆アンティーク / TGA
+   対応: LF2 / LFG / LCF / LGF / PX / LEAFGRP（ホワイトアルバム・こみっくパーティー）/
+   まじかる☆アンティーク / CZ1（こみっくパーティーDCE）/ TGA
    出力は透明度つきの 32bit DIB */
 #include "common.h"
 
-#define PLUGIN_NAME "ifleafu - Leaf image plug-in (unofficial) ver 0.1"
-#define WPLUGIN_NAME L"ifleafu - Leaf image plug-in (unofficial) ver 0.1"
+#define PLUGIN_NAME "ifleafu - Leaf image plug-in (unofficial) ver 0.2"
+#define WPLUGIN_NAME L"ifleafu - Leaf image plug-in (unofficial) ver 0.2"
 
-enum { I_NONE, I_LF2, I_LFG, I_LCF, I_LGF, I_PX, I_GRP, I_MA, I_TGA };
+enum { I_NONE, I_LF2, I_LFG, I_LCF, I_LGF, I_PX, I_GRP, I_MA, I_CZ1, I_TGA };
 
 typedef struct {
     int w, h, x, y;
@@ -32,6 +33,7 @@ static int detect(const u8 *h, size_t n, const char *name) {
     if (n >= 0x10 && memcmp(h, "LEAFGRP\0", 8) == 0) return I_GRP;
     if (n >= 12 && memcmp(h, "lgf", 3) == 0 && (h[3] == 8 || h[3] == 9 || h[3] == 24 || h[3] == 32)) return I_LGF;
     if (n >= 40 && rd32(h + 4) == 0x756DF85Fu) return I_MA;
+    if (n >= 24 && memcmp(h, "cz10", 4) == 0 && rd32(h + 4) > 0) return I_CZ1;
     if (px_head_ok(h, n)) return I_PX;
     /* TGA には目印がないので、拡張子で判断する。メモリで渡されて名前がないときは見出しだけで判断する */
     if (n >= 18 && (!name || ext_is(name, "tga")) && h[1] == 0 && (h[2] == 2 || h[2] == 10) &&
@@ -215,18 +217,29 @@ out:
 
 /* LEAFGRP（axleafu がホワイトアルバムの .grp と .c16 を合わせたもの。AXLFPAK2 の出力と同じ並び）:
    "LEAFGRP\0" + u32 + 色数 u16 + (番号, B, G, R) × 色数 + 幅 u16 + 高さ u16 + 8bit 画素（上の行から）。
-   パレットにない番号は透明 */
+   パレットにない番号は透明。
+   u32 が 1 か 3 なら こみっくパーティー（1999）: 幅の前に x・y があり、3 なら grp の後ろ（ファイルの終わり）に
+   透明度（1 画素 1 バイト、0 が不透明で 255 が透明）が続く。1 はすべて不透明 */
 static int dec_grp(const u8 *d, size_t n, Image *im) {
-    u32 nc = rd16(d + 12), i; size_t o = 14 + (size_t)nc * 4; u8 pal[256][4]; int w, h, k;
+    u32 nc = rd16(d + 12), i, kind = rd32(d + 8); size_t o = 14 + (size_t)nc * 4; u8 pal[256][4]; int w, h, k;
     if (o + 4 > n) return SPI_BROKEN;
     memset(pal, 0, sizeof pal);
+    if (kind) for (i = 0; i < 256; i++) pal[i][3] = 255;
     for (i = 0; i < nc; i++) {
         const u8 *e = d + 14 + i * 4;
         pal[e[0]][0] = e[1]; pal[e[0]][1] = e[2]; pal[e[0]][2] = e[3]; pal[e[0]][3] = 255;
     }
+    if (kind) {
+        if (o + 8 > n) return SPI_BROKEN;
+        im->x = rd16(d + o); im->y = rd16(d + o + 2); o += 4;
+    }
     w = rd16(d + o); h = rd16(d + o + 2); o += 4;
     if (o + (size_t)w * h > n || !new_image(im, w, h)) return SPI_BROKEN;
     for (k = 0; k < w * h; k++) memcpy(im->px + (size_t)k * 4, pal[d[o + k]], 4);
+    if (kind == 3 && n - o >= (size_t)w * h * 2) {
+        const u8 *m = d + n - (size_t)w * h;
+        for (k = 0; k < w * h; k++) im->px[(size_t)k * 4 + 3] = (u8)(255 - m[k]);
+    }
     return SPI_OK;
 }
 
@@ -246,6 +259,142 @@ static int dec_ma(const u8 *d, size_t n, Image *im) {
     if (q + 36 + (size_t)w * h <= n && rd32(d + q + 4) == 0xA60DC503u)
         for (x = 0; x < w * h; x++) im->px[(size_t)x * 4 + 3] = d[q + 36 + x];
     return SPI_OK;
+}
+
+/* 小さな inflate（zlib の見出し 2 バイトは飛ばす。確認用の末尾 4 バイトは見ない）。戻り値は書いたバイト数、壊れていれば 0 */
+typedef struct { const u8 *s; size_t n, p; u32 bits; int nb, bad; } Bits;
+typedef struct { u16 cnt[16], sym[288]; } Huff;
+
+static u32 getbits(Bits *b, int c) {
+    u32 v;
+    while (b->nb < c) {
+        if (b->p >= b->n) { b->bad = 1; return 0; }
+        b->bits |= (u32)b->s[b->p++] << b->nb; b->nb += 8;
+    }
+    v = b->bits & ((1u << c) - 1); b->bits >>= c; b->nb -= c;
+    return v;
+}
+
+static void huff_make(Huff *h, const u8 *len, int n) {
+    u16 ofs[16]; int i;
+    memset(h, 0, sizeof *h);
+    for (i = 0; i < n; i++) h->cnt[len[i]]++;
+    h->cnt[0] = 0; ofs[1] = 0;
+    for (i = 1; i < 15; i++) ofs[i + 1] = (u16)(ofs[i] + h->cnt[i]);
+    for (i = 0; i < n; i++) if (len[i]) h->sym[ofs[len[i]]++] = (u16)i;
+}
+
+static int huff_get(Bits *b, const Huff *h) {
+    int code = 0, first = 0, idx = 0, l;
+    for (l = 1; l < 16; l++) {
+        code |= (int)getbits(b, 1);
+        if (b->bad) return -1;
+        if (code - h->cnt[l] < first) return h->sym[idx + code - first];
+        idx += h->cnt[l]; first = (first + h->cnt[l]) << 1; code <<= 1;
+    }
+    b->bad = 1;
+    return -1;
+}
+
+static size_t inflate_z(const u8 *s, size_t n, u8 *o, size_t osz) {
+    static const u16 LB[29] = {3,4,5,6,7,8,9,10,11,13,15,17,19,23,27,31,35,43,51,59,67,83,99,115,131,163,195,227,258};
+    static const u8 LX[29] = {0,0,0,0,0,0,0,0,1,1,1,1,2,2,2,2,3,3,3,3,4,4,4,4,5,5,5,5,0};
+    static const u16 DB[30] = {1,2,3,4,5,7,9,13,17,25,33,49,65,97,129,193,257,385,513,769,1025,1537,2049,3073,4097,6145,8193,12289,16385,24577};
+    static const u8 DX[30] = {0,0,0,0,1,1,2,2,3,3,4,4,5,5,6,6,7,7,8,8,9,9,10,10,11,11,12,12,13,13};
+    static const u8 ORD[19] = {16,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1,15};
+    Bits b; Huff hl, hd; size_t op = 0; u32 last, type; int i;
+    if (n < 3) return 0;
+    memset(&b, 0, sizeof b); b.s = s + 2; b.n = n - 2;
+    do {
+        u8 len[320];
+        last = getbits(&b, 1); type = getbits(&b, 2);
+        if (b.bad || type == 3) return 0;
+        if (type == 0) {
+            u32 c;
+            b.bits = 0; b.nb = 0;
+            if (b.p + 4 > b.n) return 0;
+            c = rd16(b.s + b.p); b.p += 4;
+            if (c > b.n - b.p || c > osz - op) return 0;
+            memcpy(o + op, b.s + b.p, c); op += c; b.p += c;
+            continue;
+        }
+        if (type == 1) {
+            for (i = 0; i < 288; i++) len[i] = (u8)(i < 144 ? 8 : i < 256 ? 9 : i < 280 ? 7 : 8);
+            huff_make(&hl, len, 288);
+            for (i = 0; i < 30; i++) len[i] = 5;
+            huff_make(&hd, len, 30);
+        } else {
+            int nl = (int)getbits(&b, 5) + 257, nd = (int)getbits(&b, 5) + 1, nc = (int)getbits(&b, 4) + 4;
+            if (nl > 286 || nd > 30) return 0;
+            memset(len, 0, sizeof len);
+            for (i = 0; i < nc; i++) len[ORD[i]] = (u8)getbits(&b, 3);
+            huff_make(&hl, len, 19);
+            for (i = 0; i < nl + nd; ) {
+                int c = huff_get(&b, &hl), r; u8 v = 0;
+                if (c < 0) return 0;
+                if (c < 16) { len[i++] = (u8)c; continue; }
+                if (c == 16) { if (!i) return 0; v = len[i - 1]; r = 3 + (int)getbits(&b, 2); }
+                else r = c == 17 ? 3 + (int)getbits(&b, 3) : 11 + (int)getbits(&b, 7);
+                if (b.bad || i + r > nl + nd) return 0;
+                while (r-- > 0) len[i++] = v;
+            }
+            huff_make(&hd, len + nl, nd);
+            huff_make(&hl, len, nl);
+        }
+        for (;;) {
+            int c = huff_get(&b, &hl); u32 ln, d;
+            if (c < 0) return 0;
+            if (c == 256) break;
+            if (c < 256) { if (op >= osz) return 0; o[op++] = (u8)c; continue; }
+            if ((c -= 257) >= 29) return 0;
+            ln = LB[c] + getbits(&b, LX[c]);
+            if ((c = huff_get(&b, &hd)) < 0 || c >= 30) return 0;
+            d = DB[c] + getbits(&b, DX[c]);
+            if (b.bad || d > op || ln > osz - op) return 0;
+            for (; ln > 0; ln--, op++) o[op] = o[op - d];
+        }
+    } while (!last);
+    return op;
+}
+
+/* CZ1（こみっくパーティーDCE）: "cz10" + 枚数 u32、1 枚ごとに 幅・高さ・x・y（u16）+ 大きさ u32 + 1 画素のバイト数 u32。
+   何枚も入っているときは 1 枚目（立ち絵なら体）を表示する。
+   行ごとに 種類 u8（0 = そのまま。1〜3 は 大きさ u16（ビッグエンディアン）+ zlib）。行の中は B・G・R・A の順に
+   色ごとにまとまって並ぶ。種類 2 は 左の値 - 差（行の先頭だけは値そのもの）、3 は 上の行の値 - 差 */
+static int dec_cz1(const u8 *d, size_t n, Image *im) {
+    u32 cnt = rd32(d + 4), i, m; int w = rd16(d + 8), h = rd16(d + 10), x, y, c; size_t p, end; u8 *buf, *cur, *prev, *t;
+    if (cnt > (n - 8) / 16) return SPI_BROKEN;
+    if (rd32(d + 20) != 4) return SPI_NOT_SUPPORT;
+    p = 8 + 16 * (size_t)cnt;
+    if (rd32(d + 16) > n - p) return SPI_BROKEN;
+    end = p + rd32(d + 16);
+    if (!new_image(im, w, h)) return SPI_BROKEN;
+    im->x = rd16(d + 12); im->y = rd16(d + 14);
+    m = (u32)w * 4;
+    if (!(buf = (u8 *)calloc(m, 2))) return SPI_NO_MEMORY;
+    cur = buf; prev = buf + m;
+    for (y = 0; y < h; y++) {
+        int type; const u8 *s;
+        if (p >= end) break;
+        type = d[p++];
+        if (type == 0) {
+            if (end - p < m) break;
+            memcpy(cur, d + p, m); p += m;
+        } else {
+            size_t ln;
+            if (type > 3 || end - p < 2) break;
+            ln = (size_t)d[p] << 8 | d[p + 1]; p += 2;
+            if (end - p < ln || inflate_z(d + p, ln, cur, m) != m) break;
+            p += ln;
+            if (type == 2) for (i = 1; i < m; i++) cur[i] = (u8)(cur[i - 1] - cur[i]);
+            else if (type == 3) for (i = 0; i < m; i++) cur[i] = (u8)(prev[i] - cur[i]);
+        }
+        for (c = 0; c < 4; c++)
+            for (x = 0, s = cur + (size_t)c * w; x < w; x++) PIX(im, x, y)[c] = s[x];
+        t = cur; cur = prev; prev = t;
+    }
+    free(buf);
+    return y == h ? SPI_OK : SPI_BROKEN;
 }
 
 /* TGA（無圧縮と RLE、24/32bit）。Leaf の TGA はビット数などが 0 のことがあるので補う */
@@ -287,6 +436,7 @@ static int decode(const u8 *d, size_t n, const char *name, Image *im) {
     case I_PX: return dec_px(d, n, im);
     case I_GRP: return dec_grp(d, n, im);
     case I_MA: return dec_ma(d, n, im);
+    case I_CZ1: return dec_cz1(d, n, im);
     case I_TGA: return dec_tga(d, n, im);
     }
     return SPI_NOT_SUPPORT;
@@ -342,8 +492,8 @@ int WINAPI GetPluginInfo(int infono, LPSTR buf, int buflen) {
     switch (infono) {
     case 0: return set_info(buf, buflen, "00IN");
     case 1: return set_info(buf, buflen, PLUGIN_NAME);
-    case 2: return set_info(buf, buflen, "*.lf2;*.lfg;*.lcf;*.lgf;*.px;*.grp;*.ma;*.tga");
-    case 3: return set_info(buf, buflen, "Leaf image (LF2/LFG/LCF/LGF/PX/GRP/TGA)");
+    case 2: return set_info(buf, buflen, "*.lf2;*.lfg;*.lcf;*.lgf;*.px;*.grp;*.ma;*.cz1;*.tga");
+    case 3: return set_info(buf, buflen, "Leaf image (LF2/LFG/LCF/LGF/PX/GRP/CZ1/TGA)");
     }
     return 0;
 }
