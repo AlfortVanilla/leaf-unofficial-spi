@@ -62,10 +62,12 @@ static int detect(const u8 *h, size_t n, u64 total) {
         32 + 32 * (u64)rd16(h + 0x1C) <= total) return F_MA;
     if (n >= 32) {
         u32 cnt = rd32(h), i;
-        if (cnt > 0 && cnt < 0x100000 && rd32(h + 28) == 4 + 28 * cnt && 4 + 28 * (u64)cnt <= total) {
-            /* こみっくパーティーには、先頭に空き（名前も大きさもない件）が並ぶ書庫がある。空きは飛ばして最初の名前で確かめる */
+        if (cnt > 0 && cnt < 0x100000 && 4 + 28 * (u64)cnt <= total) {
+            /* 先頭に空き（大きさ 0 の件）が並ぶ書庫がある（こみっくパーティー、初音のないしょ！！の HBYH.PAK）。
+               空きは飛ばし、最初の中身の位置が索引の直後であることと、名前で確かめる */
             u32 k = 0;
-            while (k + 1 < cnt && 4 + 28 * (k + 2) <= n && !h[4 + 28 * k] && !rd32(h + 20 + 28 * k)) k++;
+            while (k + 1 < cnt && 4 + 28 * (k + 2) <= n && !rd32(h + 20 + 28 * k)) k++;
+            if (rd32(h + 28 * k + 28) != 4 + 28 * cnt || !rd32(h + 20 + 28 * k)) return F_NONE;
             for (i = 0; i < 16 && h[4 + 28 * k + i]; i++)
                 if (h[4 + 28 * k + i] < 0x20) return F_NONE;
             if (i > 0) return F_WA1;
@@ -429,11 +431,31 @@ static Archive *get_archive(LPCSTR path, LONG_PTR base, int *err) {
 /* ---- 中身の展開 ---- */
 
 /* ホワイトアルバム（1998）の LZ: フラグは下位ビットから（1 = そのまま）、参照 lo,hi は
-   長さ (lo & 15) + 3（15 なら次の 1 バイトを足す）、位置 (hi << 4) | (lo >> 4)、2048 バイトの窓。
+   長さ (lo & 15) + 3（15 なら次の 1 バイトを足す）、位置 (hi << 4) | (lo >> 4)、2048 か 4096 バイトの窓。
    参照は書き込む前の窓の内容を読む。窓の初めの値は 0xFF
    （こみっくパーティーの透明度のデータは、まだ書いていない所の 0xFF を参照する） */
+/* 窓の大きさを調べる。初音のないしょ！！は 4096、ほかは 2048。
+   2048 以上の位置への参照が 1 つでもあれば 4096 とみなす */
+static u32 wa1_window(const u8 *s, size_t n, size_t osz) {
+    size_t p = 0, op = 0; int b;
+    while (p < n && op < osz) {
+        u32 f = s[p++];
+        for (b = 0; b < 8 && p < n && op < osz; b++) {
+            if ((f >> b) & 1) { p++; op++; }
+            else {
+                u32 lo;
+                if (p + 1 >= n) return 2048;
+                if (s[p + 1] & 0x80) return 4096;
+                lo = s[p] & 15; p += 2; op += lo + 3;
+                if (lo == 15 && p < n) op += s[p++];
+            }
+        }
+    }
+    return 2048;
+}
+
 static size_t wa1_lz(const u8 *s, size_t n, u8 *o, size_t osz) {
-    u8 win[2048], tmp[300]; u32 wp = 0; size_t p = 0, op = 0;
+    u8 win[4096], tmp[300]; u32 wp = 0, wsz = wa1_window(s, n, osz), wm = wsz - 1; size_t p = 0, op = 0;
     u32 fill = 0;   /* 窓に書いた量。埋まるまでは、書いた範囲の終わりで先頭へ折り返す */
     memset(win, 0, sizeof win);
     while (p < n && op < osz) {
@@ -441,8 +463,8 @@ static size_t wa1_lz(const u8 *s, size_t n, u8 *o, size_t osz) {
         for (b = 0; b < 8; b++) {
             if (p >= n || op >= osz) break;
             if ((f >> b) & 1) {
-                u8 c = s[p++]; o[op++] = c; win[wp] = c; wp = (wp + 1) & 2047;
-                if (fill < 2048) fill++;
+                u8 c = s[p++]; o[op++] = c; win[wp] = c; wp = (wp + 1) & wm;
+                if (fill < wsz) fill++;
             } else {
                 u32 lo, hi, ln, off, k;
                 if (p + 1 >= n) { p = n; break; }
@@ -451,7 +473,7 @@ static size_t wa1_lz(const u8 *s, size_t n, u8 *o, size_t osz) {
                 if ((lo & 15) == 15 && p < n) ln += s[p++];
                 off = (hi << 4) | (lo >> 4);
                 for (k = 0; k < ln; k++) tmp[k] = fill ? win[(off + k) % fill] : 0;
-                for (k = 0; k < ln && op < osz; k++) { o[op++] = tmp[k]; win[wp] = tmp[k]; wp = (wp + 1) & 2047; if (fill < 2048) fill++; }
+                for (k = 0; k < ln && op < osz; k++) { o[op++] = tmp[k]; win[wp] = tmp[k]; wp = (wp + 1) & wm; if (fill < wsz) fill++; }
             }
         }
     }
